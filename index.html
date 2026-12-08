@@ -87,6 +87,7 @@
         h1 { font-size: 23px; }
     }
 </style>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js"></script>
 </head>
 <body>
 <div class="container">
@@ -159,6 +160,7 @@
     var crossInput = document.getElementById("crossOrigin");
     var logElement = document.getElementById("log");
     var statusElement = document.getElementById("playbackStatus");
+    var hlsInstance = null;
 
     function log(message) {
         var now = new Date();
@@ -199,7 +201,9 @@
             fetch: typeof window.fetch,
             xhr: typeof window.XMLHttpRequest,
             promise: typeof window.Promise,
-            localStorage: typeof window.localStorage
+            localStorage: typeof window.localStorage,
+            hlsJsLoaded: typeof window.Hls,
+            hlsJsSupported: !!(window.Hls && window.Hls.isSupported && window.Hls.isSupported())
         };
 
         document.getElementById("userAgent").textContent = data.userAgent;
@@ -213,7 +217,9 @@
             "Fetch: " + data.fetch + "\n" +
             "XMLHttpRequest: " + data.xhr + "\n" +
             "Promise: " + data.promise + "\n" +
-            "localStorage: " + data.localStorage;
+            "localStorage: " + data.localStorage + "\n" +
+            "Hls.js cargado: " + data.hlsJsLoaded + "\n" +
+            "Hls.js compatible (MSE): " + data.hlsJsSupported;
 
         document.getElementById("browserStatus").textContent =
             "Diagnóstico del navegador completado. Revisa las capacidades y realiza pruebas reales.";
@@ -225,11 +231,103 @@
         if (selected !== "auto") {
             return selected;
         }
-        var cleanUrl = url.split("?")[0].toLowerCase();
-        if (cleanUrl.slice(-5) === ".m3u8") {
+        var lowerUrl = url.toLowerCase();
+        if (lowerUrl.indexOf(".m3u8") !== -1 || lowerUrl.indexOf("m3u8") !== -1) {
             return "hls";
         }
         return "mp4";
+    }
+
+    function destroyHls() {
+        if (hlsInstance) {
+            try {
+                hlsInstance.destroy();
+                log("Instancia Hls.js destruida.");
+            } catch (e) {
+                log("Error al cerrar Hls.js: " + e.message);
+            }
+            hlsInstance = null;
+        }
+    }
+
+    function startNativeHls(url) {
+        log("HLS: intentando reproducción nativa del navegador.");
+        video.src = url;
+        video.load();
+        setStatus("HLS detectado. Probando reproducción HLS nativa...", "warn");
+        startPlayback();
+    }
+
+    function startPlayback() {
+        var playResult;
+        try {
+            playResult = video.play();
+            if (playResult && typeof playResult.then === "function") {
+                playResult.then(function () {
+                    setStatus("El navegador inició la reproducción.", "ok");
+                    log("play() resuelto correctamente.");
+                }).catch(function (error) {
+                    setStatus("No se pudo iniciar automáticamente. Intenta pulsar Play en el reproductor.", "warn");
+                    log("play() rechazado: " + error.name + " - " + error.message);
+                });
+            }
+        } catch (error) {
+            setStatus("Error al iniciar reproducción: " + error.message, "error");
+            log("Excepción en play(): " + error.name + " - " + error.message);
+        }
+    }
+
+    function startHlsJs(url) {
+        if (!window.Hls) {
+            setStatus("HLS detectado, pero Hls.js no pudo cargarse desde el CDN.", "error");
+            log("Hls.js no está disponible. Comprueba la conexión a Internet y el acceso a cdn.jsdelivr.net.");
+            return;
+        }
+        if (!window.Hls.isSupported || !window.Hls.isSupported()) {
+            setStatus("Este navegador no soporta MediaSource para utilizar Hls.js y no declara soporte HLS nativo.", "error");
+            log("Hls.js no es compatible: MediaSource no está disponible o no soporta los tipos requeridos.");
+            return;
+        }
+
+        log("HLS: utilizando Hls.js como alternativa mediante MediaSource.");
+        setStatus("HLS detectado. Hls.js está preparando el stream...", "warn");
+        hlsInstance = new window.Hls({
+            enableWorker: false,
+            lowLatencyMode: false,
+            backBufferLength: 30
+        });
+
+        hlsInstance.on(window.Hls.Events.MEDIA_ATTACHED, function () {
+            log("Hls.js: elemento de video conectado.");
+            hlsInstance.loadSource(url);
+        });
+
+        hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, function (event, data) {
+            var levels = data && data.levels ? data.levels.length : 0;
+            log("Hls.js: manifiesto cargado. Variantes disponibles: " + levels);
+            startPlayback();
+        });
+
+        hlsInstance.on(window.Hls.Events.ERROR, function (event, data) {
+            var details = data && data.details ? data.details : "desconocido";
+            var type = data && data.type ? data.type : "desconocido";
+            log("Hls.js ERROR: type=" + type + ", details=" + details + ", fatal=" + !!(data && data.fatal));
+            if (data && data.fatal) {
+                if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
+                    setStatus("Error de red HLS. Puede ser CORS, URL, autenticación o conectividad. Revisa el diagnóstico.", "error");
+                    log("Hls.js: error fatal de red; no se realizará una recuperación automática indefinida.");
+                } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+                    setStatus("Error de decodificación o formato multimedia HLS.", "error");
+                    log("Hls.js: error fatal de medios.");
+                    try { hlsInstance.recoverMediaError(); } catch (e) { log("No fue posible recuperar el error multimedia: " + e.message); }
+                } else {
+                    setStatus("Error fatal de HLS. Consulta los detalles del diagnóstico.", "error");
+                    destroyHls();
+                }
+            }
+        });
+
+        hlsInstance.attachMedia(video);
     }
 
     function playUrl() {
@@ -245,6 +343,7 @@
 
         var type = getMediaType(url);
         try {
+            destroyHls();
             video.pause();
             video.removeAttribute("src");
             video.load();
@@ -255,22 +354,26 @@
                 video.removeAttribute("crossorigin");
             }
 
-            video.src = url;
-            video.load();
-
             log("Solicitada reproducción: " + type);
             log("URL: " + url.replace(/([?&](?:username|password|token|auth)=)[^&]*/ig, "$1[OCULTO]"));
-            setStatus("URL cargada. Esperando eventos de reproducción...", "warn");
 
-            var playResult = video.play();
-            if (playResult && typeof playResult.then === "function") {
-                playResult.then(function () {
-                    setStatus("El navegador inició la reproducción.", "ok");
-                    log("play() resuelto correctamente.");
-                }).catch(function (error) {
-                    setStatus("No se pudo iniciar automáticamente. Intenta pulsar Play en el reproductor.", "warn");
-                    log("play() rechazado: " + error.name + " - " + error.message);
-                });
+            if (type === "hls") {
+                var hlsJsAvailable = !!(window.Hls && window.Hls.isSupported && window.Hls.isSupported());
+                var nativeHls = canPlay("application/vnd.apple.mpegurl") !== "no" ||
+                    canPlay("application/x-mpegURL") !== "no";
+                if (hlsJsAvailable) {
+                    startHlsJs(url);
+                } else if (nativeHls) {
+                    log("Hls.js no está disponible o MediaSource no es compatible; usando HLS nativo.");
+                    startNativeHls(url);
+                } else {
+                    startHlsJs(url);
+                }
+            } else {
+                video.src = url;
+                video.load();
+                setStatus("URL MP4 cargada. Esperando eventos de reproducción...", "warn");
+                startPlayback();
             }
         } catch (error) {
             setStatus("Error al cargar el contenido: " + error.message, "error");
@@ -279,6 +382,7 @@
     }
 
     function stopPlayback() {
+        destroyHls();
         video.pause();
         video.removeAttribute("src");
         video.load();
